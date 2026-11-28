@@ -1,0 +1,21 @@
+name = "yg-notify-relay"
+main = "src/worker.js"
+compatibility_date = "2025-01-01"
+workers_dev = true
+
+# 网页控制台：index.html / app.js / style.css / favicon.svg
+[assets]
+directory = "./public"
+
+# 工作流会用真实的 database_id 覆盖下面这一行
+[[d1_databases]]
+binding = "DB"
+database_name = "yg-relay-db"
+database_id = "00000000-0000-0000-0000-000000000000"
+
+[observability]
+enabled = true
+
+# 可选配置（在 Cloudflare 控制台 Worker → Settings → Variables 添加）：
+#   YG_PBKDF2_ITERATIONS  PBKDF2 迭代次数，默认 25000；付费版可以调高到 100000+
+#   YG_TZ_OFFSET_MINUTES  “今天”统计使用的时区偏移，默认 480（东八区）

@@ -1,0 +1,141 @@
+# =====================================================================
+# YG 消息转发中继 · 一键部署到 Cloudflare Workers
+#
+# 使用前只需在 GitHub 仓库 Settings → Secrets and variables → Actions
+# 里配置两个 Secret：
+#
+#   CLOUDFLARE_API_TOKEN   Cloudflare API Token（需要 Workers Scripts:Edit、D1:Edit）
+#   CLOUDFLARE_ACCOUNT_ID  Cloudflare 账户 ID（控制台右侧 / 域名的 Account ID）
+#
+# 之后在 Actions 页面运行「部署到 Cloudflare Workers」即可；
+# 推送 main 也会自动部署。工作流会自动创建/复用 D1、初始化表结构、部署 Worker。
+# =====================================================================
+
+name: 部署到 Cloudflare Workers
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - name: 检查部署密钥
+        run: |
+          if [ -z "${{ secrets.CLOUDFLARE_API_TOKEN }}" ] || [ -z "${{ secrets.CLOUDFLARE_ACCOUNT_ID }}" ]; then
+            echo "::error::请先在 Settings → Secrets and variables → Actions 配置 CLOUDFLARE_API_TOKEN 和 CLOUDFLARE_ACCOUNT_ID"
+            exit 1
+          fi
+
+      - name: 拉取代码
+        uses: actions/checkout@v4
+
+      - name: 安装 Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+
+      - name: 安装依赖
+        run: npm ci
+
+      - name: 关闭 Wrangler 遥测
+        run: npx wrangler telemetry disable
+
+      # ==================== D1：自动创建 + 回填 database_id ====================
+      - name: 创建或复用 D1 数据库
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          set -euo pipefail
+          DB_NAME="yg-relay-db"
+
+          echo "查询现有 D1 数据库..."
+          DB_ID=$(npx wrangler d1 list --json 2>/dev/null \
+            | jq -r --arg n "$DB_NAME" '.[] | select(.name == $n) | .uuid' \
+            | head -n1 || true)
+
+          if [ -z "${DB_ID:-}" ] || [ "$DB_ID" = "null" ]; then
+            echo "未找到 $DB_NAME，正在创建..."
+            npx wrangler d1 create "$DB_NAME"
+            DB_ID=$(npx wrangler d1 list --json 2>/dev/null \
+              | jq -r --arg n "$DB_NAME" '.[] | select(.name == $n) | .uuid' \
+              | head -n1 || true)
+          else
+            echo "复用现有数据库: $DB_NAME"
+          fi
+
+          if [ -z "${DB_ID:-}" ] || [ "$DB_ID" = "null" ]; then
+            echo "::error::无法创建或找到 D1 数据库 $DB_NAME"
+            exit 1
+          fi
+          echo "D1 database_id=$DB_ID"
+
+          DB_ID="$DB_ID" python3 - <<'PY'
+          import os
+          import pathlib
+          import re
+
+          db_id = os.environ["DB_ID"]
+          path = pathlib.Path("wrangler.toml")
+          text = path.read_text(encoding="utf-8")
+          text, count = re.subn(
+              r'(database_id\s*=\s*")[^"]*(")',
+              lambda m: m.group(1) + db_id + m.group(2),
+              text,
+              count=1,
+          )
+          if count != 1:
+              raise SystemExit("wrangler.toml 中未找到 database_id")
+          path.write_text(text, encoding="utf-8")
+          print("已回填 wrangler.toml:", db_id)
+          PY
+
+          echo "DB_ID=$DB_ID" >> "$GITHUB_ENV"
+
+      - name: 初始化数据库表结构（可重复执行）
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          npx wrangler d1 execute yg-relay-db --remote --file=./schema.sql --config wrangler.toml
+
+      # ==================== 部署 ====================
+      - name: 部署 Worker
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          set -o pipefail
+          npx wrangler deploy --config wrangler.toml 2>&1 | tee deploy.log
+          WORKER_URL=$(grep -oE 'https://[A-Za-z0-9._-]+\.workers\.dev' deploy.log | head -n1 || true)
+          echo "WORKER_URL=$WORKER_URL" >> "$GITHUB_ENV"
+
+      - name: 输出部署结果
+        if: always()
+        run: |
+          {
+            echo "## 部署结果"
+            echo ""
+            if [ -n "${WORKER_URL:-}" ]; then
+              echo "- Worker 地址：${WORKER_URL}"
+            else
+              echo "- Worker 地址：请到 Cloudflare 控制台 Workers & Pages 查看"
+            fi
+            echo "- D1 数据库：yg-relay-db（${DB_ID:-未知}）"
+            echo ""
+            echo "### 下一步"
+            echo "1. 打开 Worker 地址，首次会进入初始化页。"
+            echo "2. 设置网页密码，页面会显示手机接入令牌。"
+            echo "3. 手机 App 填 Worker 地址 + 令牌即可开始转发。"
+          } >> "$GITHUB_STEP_SUMMARY"

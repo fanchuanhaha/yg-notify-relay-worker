@@ -1,0 +1,16 @@
+{
+  "name": "yg-notify-relay-worker",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "YG 消息转发中继 · Cloudflare Workers + D1 版",
+  "scripts": {
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy",
+    "db:local": "wrangler d1 execute yg-relay-db --local --file=./schema.sql",
+    "db:remote": "wrangler d1 execute yg-relay-db --remote --file=./schema.sql"
+  },
+  "devDependencies": {
+    "wrangler": "^4.0.0"
+  }
+}
